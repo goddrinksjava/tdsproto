@@ -23,6 +23,11 @@
 
 #define TDSP_ALIGN_UP(n) (((n) + (TDSP_ALIGN - 1)) & ~((size_t)TDSP_ALIGN - 1))
 
+/* LOGIN7's fixed part and its extension block. The record is built once into
+   `l7_head`/`l7_ext` and streamed across packets, so these sizes live here. */
+#define TDSP_LOGIN7_HEADER 94u
+#define TDSP_LOGIN7_EXT    11u   /* 4-byte extension offset + 7-byte feature block */
+
 enum {
     TDSP_CORE_F_POISONED = 1u << 0,
     TDSP_CORE_F_INPUT_CLOSED = 1u << 1,
@@ -39,6 +44,7 @@ typedef enum {
     TDSP_PHASE_LOGIN7_OUT,
     TDSP_PHASE_LOGIN_IN,
     TDSP_PHASE_SSPI_OUT,
+    TDSP_PHASE_TLS_STOP,      /* login-only: Login7 sent, waiting for the driver to detach */
     TDSP_PHASE_READY,
     TDSP_PHASE_REQUEST_OUT,
     TDSP_PHASE_REQUEST_IN,
@@ -212,7 +218,8 @@ struct tdsp_fill {
 
 struct tdsp_core {
     uint32_t magic;
-    uint32_t version;
+    uint32_t version;      /* the library's major, == TDSP_VERSION_MAJOR */
+    uint32_t caller_minor; /* judged a minimum at init, then kept for later use */
     uint32_t flags;
     tdsp_phase phase;
     tdsp_fill fill;
@@ -259,10 +266,20 @@ struct tdsp_core {
     uint8_t txn[8];
     int in_txn;
 
-    /* External authentication token, borrowed until LOGIN7 is sent. */
+    /* External authentication token, borrowed until LOGIN7 is fully written. */
     const uint8_t *auth_token;
     uint32_t auth_len;
     uint8_t auth_ready;
+
+    /* LOGIN7 resumable build: stage, source offset within it, and the two fixed
+       blocks. `l7_active` is 0 once the last byte has been framed. */
+    uint8_t l7_active;
+    uint8_t l7_stage;
+    uint32_t l7_src;
+    uint8_t l7_head[TDSP_LOGIN7_HEADER];
+    uint8_t l7_ext[TDSP_LOGIN7_EXT];
+    const uint8_t *l7_token;
+    uint32_t l7_token_len;
 
     /* Login SSPI exchange. `sspi_off/len` describe the server's token in `in`
        (absolute offset, valid until the next poll), `sspi_reply` is the
@@ -279,7 +296,6 @@ struct tdsp_core {
     int32_t err_number;
     uint8_t err_class;
     uint8_t err_state;
-    uint8_t err_retry;
     uint32_t err_off, err_len;
     uint8_t env_kind;
     uint32_t env_off, env_len;
@@ -444,10 +460,13 @@ void tdsp_in_parse_header(tdsp_core *c);
 void tdsp_input_reset(tdsp_core *c);
 int tdsp_in_message_ready(const tdsp_core *c);
 
-/* Login. */
+/* Login. `tdsp_login7_begin` lays the record out and frames the first packet;
+   `tdsp_login7_next` frames the next one and reports whether it produced any,
+   so LOGIN7 can span as many packets as the negotiated size requires. */
 tdsp_rc tdsp_build_prelogin(tdsp_core *c);
 tdsp_rc tdsp_parse_prelogin(tdsp_core *c);
-tdsp_rc tdsp_build_login7(tdsp_core *c, const uint8_t *token, size_t token_len);
+tdsp_rc tdsp_login7_begin(tdsp_core *c);
+tdsp_rc tdsp_login7_next(tdsp_core *c, int *produced);
 tdsp_rc tdsp_start_login(tdsp_core *c);
 tdsp_ev tdsp_parse_login_message(tdsp_core *c, tdsp_rc *rc);
 /* One SSPI reply message, packet type 0x11: a raw payload split across packets,

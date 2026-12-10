@@ -1,3 +1,4 @@
+/* UTF-8 and UTF-16 validation, length counting and transcoding primitives. */
 #include "tdsp_internal.h"
 #include "tdsp_wire.h"
 

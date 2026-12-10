@@ -16,8 +16,9 @@ fi
 case "$target" in
 server) src=fuzz/fuzz_server.c ;;
 api)    src=fuzz/fuzz_api.c ;;
+login7) src=fuzz/fuzz_login7.c ;;
 *)
-    echo "usage: $0 [server|api]" >&2
+    echo "usage: $0 [server|api|login7]" >&2
     exit 2
     ;;
 esac

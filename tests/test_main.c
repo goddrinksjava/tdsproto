@@ -51,7 +51,7 @@ static tdsp_core *make_core(void)
     tdsp_rc rc;
 
     CHECK(tdsp_state_size() <= sizeof state);
-    rc = tdsp_init(state, sizeof state, TDSP_VERSION_MAJOR, &c);
+    rc = tdsp_init(state, sizeof state, TDSP_VERSION_MAJOR, TDSP_VERSION_MINOR, &c);
     CHECK(rc == TDSP_OK);
     CHECK(c != NULL);
     CHECK(tdsp_set_buf(c, TDSP_BUF_IN, in_buf, sizeof in_buf) == TDSP_OK);
@@ -103,12 +103,22 @@ static void test_abi_and_state(void)
     CHECK(tdsp_version_major() == TDSP_VERSION_MAJOR);
     CHECK(tdsp_version_minor() == TDSP_VERSION_MINOR);
     CHECK(tdsp_version_patch() == TDSP_VERSION_PATCH);
-    CHECK(tdsp_init(state, sizeof state, TDSP_VERSION_MAJOR + 1, &c) ==
+    CHECK(tdsp_init(state, sizeof state, TDSP_VERSION_MAJOR + 1, TDSP_VERSION_MINOR, &c) ==
           TDSP_VERSION_MISMATCH);
     CHECK(c == NULL);
-    CHECK(tdsp_init(tiny, sizeof tiny, TDSP_VERSION_MAJOR, &c) == TDSP_TOO_SMALL);
+    /* The minor is a minimum: a caller built for a newer minor needs a newer
+       library, so it is refused like a major mismatch. (TDSP_VERSION_MINOR is 0
+       today, so the accepted side is the equal case; a caller built for a lower
+       minor takes the same branch.) */
+    CHECK(tdsp_init(state, sizeof state, TDSP_VERSION_MAJOR, TDSP_VERSION_MINOR + 1, &c) ==
+          TDSP_VERSION_MISMATCH);
     CHECK(c == NULL);
-    CHECK(tdsp_init(state + 1, sizeof state - 1, TDSP_VERSION_MAJOR, &c) ==
+    CHECK(tdsp_init(state, sizeof state, TDSP_VERSION_MAJOR, TDSP_VERSION_MINOR, &c) ==
+          TDSP_OK);
+    CHECK(c != NULL);
+    CHECK(tdsp_init(tiny, sizeof tiny, TDSP_VERSION_MAJOR, TDSP_VERSION_MINOR, &c) == TDSP_TOO_SMALL);
+    CHECK(c == NULL);
+    CHECK(tdsp_init(state + 1, sizeof state - 1, TDSP_VERSION_MAJOR, TDSP_VERSION_MINOR, &c) ==
           TDSP_ERR);
     CHECK(c == NULL);
 }
@@ -196,6 +206,256 @@ static void test_connect_and_login(void)
         CHECK(minor == 0);
         CHECK(build == 2560);
     }
+}
+
+/* LOGIN7 is a message, not a packet: the same record must come out byte for
+   byte when the packet size forces it across several packets. */
+static void test_login7_split(void)
+{
+    static const unsigned char prelogin_reply[] = {
+        0x00, 0x00, 0x0B, 0x00, 0x06,
+        0x01, 0x00, 0x11, 0x00, 0x01,
+        0xFF,
+        15, 0, 40, 0, 0, 0,
+        0x02
+    };
+    unsigned char packet[512];
+    static unsigned char whole[4 << 10];
+    static unsigned char parts[4 << 10];
+    size_t whole_len = 0, parts_len = 0;
+    tdsp_core *c;
+    const tdsp_fill *f;
+    uint32_t off, len;
+    char buf[256];
+    unsigned char pass_utf16[250];
+    size_t i;
+    int packets = 0, last = 0;
+
+    sent_len = 0;
+    c = make_core();
+    for (i = 0; i < 255; i++) buf[i] = 'h';
+    CHECK(tdsp_set_str(c, TDSP_STR_HOST, buf, 255) == TDSP_OK);
+    for (i = 0; i < 127; i++) buf[i] = 'u';
+    CHECK(tdsp_set_str(c, TDSP_STR_USER, buf, 127) == TDSP_OK);
+    /* 123 ASCII bytes plus U+1F600, a surrogate pair in UTF-16. */
+    for (i = 0; i < 123; i++) buf[i] = 'p';
+    buf[123] = (char)0xF0;
+    buf[124] = (char)0x9F;
+    buf[125] = (char)0x98;
+    buf[126] = (char)0x80;
+    CHECK(tdsp_set_str(c, TDSP_STR_PASSWORD, buf, 127) == TDSP_OK);
+    for (i = 0; i < 123; i++) {
+        pass_utf16[i * 2] = 'p';
+        pass_utf16[i * 2 + 1] = 0;
+    }
+    pass_utf16[246] = 0x3D;
+    pass_utf16[247] = 0xD8;              /* U+D83D */
+    pass_utf16[248] = 0x00;
+    pass_utf16[249] = 0xDE;              /* U+DE00 */
+    for (i = 0; i < 127; i++) buf[i] = 'a';
+    CHECK(tdsp_set_str(c, TDSP_STR_APPNAME, buf, 127) == TDSP_OK);
+    for (i = 0; i < 127; i++) buf[i] = 'd';
+    CHECK(tdsp_set_str(c, TDSP_STR_DATABASE, buf, 127) == TDSP_OK);
+
+    CHECK(tdsp_connect(c) == TDSP_OK);
+    f = tdsp_poll(c);
+    CHECK(tdsp_fill_ev(f) == TDSP_EV_NEED_OUT);
+    drain_out(c);
+    f = tdsp_poll(c);
+    CHECK(tdsp_fill_ev(f) == TDSP_EV_NEED_IN);
+    make_packet(packet, 0x04, prelogin_reply, sizeof prelogin_reply);
+    feed(c, packet, 8 + sizeof prelogin_reply);
+
+    /* At the default 4096 the whole record is one packet. */
+    f = tdsp_poll(c);
+    CHECK(tdsp_fill_ev(f) == TDSP_EV_NEED_OUT);
+    CHECK(tdsp_out_pending(c, &off, &len));
+    CHECK(out_buf[off] == 0x10);
+    CHECK(out_buf[off + 1] & 0x01);
+    CHECK(len <= 4096);
+    whole_len = len - 8;
+    CHECK(whole_len <= sizeof whole);
+    memcpy(whole, out_buf + off + 8, whole_len);
+    drain_out(c);
+    f = tdsp_poll(c);
+    CHECK(tdsp_fill_ev(f) == TDSP_EV_NEED_IN);
+    CHECK(whole_len > 512);              /* it cannot fit one minimum packet */
+
+    /* The password is obfuscated bytewise; undo it and check the encoding,
+       including the surrogate pair. */
+    {
+        uint32_t poff = (uint32_t)whole[44] | ((uint32_t)whole[45] << 8);
+        uint32_t punits = (uint32_t)whole[46] | ((uint32_t)whole[47] << 8);
+        CHECK(punits == 125);
+        CHECK(poff + punits * 2 <= whole_len);
+        for (i = 0; i < punits * 2; i++) {
+            uint8_t b = whole[poff + i];
+            uint8_t plain = (uint8_t)(((b << 4) | (b >> 4)) ^ 0x5A);
+            CHECK(plain == pass_utf16[i]);
+        }
+    }
+
+    /* At the minimum 512 the same record spans several, identical otherwise. */
+    tdsp_reset(c);
+    CHECK(tdsp_set_u32(c, TDSP_OPT_PACKET_SIZE, 512) == TDSP_OK);
+    CHECK(tdsp_connect(c) == TDSP_OK);
+    f = tdsp_poll(c);
+    CHECK(tdsp_fill_ev(f) == TDSP_EV_NEED_OUT);
+    drain_out(c);
+    f = tdsp_poll(c);
+    CHECK(tdsp_fill_ev(f) == TDSP_EV_NEED_IN);
+    make_packet(packet, 0x04, prelogin_reply, sizeof prelogin_reply);
+    feed(c, packet, 8 + sizeof prelogin_reply);
+
+    for (;;) {
+        f = tdsp_poll(c);
+        if (tdsp_fill_ev(f) == TDSP_EV_NEED_IN)
+            break;
+        CHECK(tdsp_fill_ev(f) == TDSP_EV_NEED_OUT);
+        CHECK(!last);
+        CHECK(tdsp_out_pending(c, &off, &len));
+        CHECK(len <= 512);
+        CHECK(out_buf[off] == 0x10);
+        CHECK(out_buf[off + 6] == (unsigned char)(packets + 1));
+        last = out_buf[off + 1] & 0x01;
+        CHECK(parts_len + (len - 8) <= sizeof parts);
+        memcpy(parts + parts_len, out_buf + off + 8, len - 8);
+        parts_len += len - 8;
+        packets++;
+        drain_out(c);
+    }
+    CHECK(packets > 1);
+    CHECK(last);
+    CHECK(parts_len == whole_len);
+    /* Only the declared packet size (bytes 8..11) may differ. */
+    CHECK(memcmp(parts, whole, 8) == 0);
+    CHECK(memcmp(parts + 12, whole + 12, whole_len - 12) == 0);
+    CHECK(parts[8] == 0x00 && parts[9] == 0x02);   /* 512 */
+    CHECK(whole[8] == 0x00 && whole[9] == 0x10);   /* 4096 */
+    CHECK(((uint32_t)parts[0] | ((uint32_t)parts[1] << 8) |
+           ((uint32_t)parts[2] << 16) | ((uint32_t)parts[3] << 24)) ==
+          (uint32_t)parts_len);
+}
+
+static void test_login_only_detach(void)
+{
+    static const unsigned char prelogin_reply[] = {
+        0x00, 0x00, 0x0B, 0x00, 0x06,
+        0x01, 0x00, 0x11, 0x00, 0x01,
+        0xFF,
+        15, 0, 40, 0, 0, 0,
+        0x00                    /* server accepts ENCRYPT_OFF (login-only) */
+    };
+    static const unsigned char loginack_done[] = {
+        0xAD, 10, 0,
+        0x01,
+        0x74, 0x00, 0x00, 0x04,
+        0x00,
+        16, 0,
+        0x0A, 0x00,
+        0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    };
+    unsigned char packet[512];
+    tdsp_core *c;
+    const tdsp_fill *f;
+
+    sent_len = 0;
+    c = make_core();
+    CHECK(tdsp_set_u32(c, TDSP_OPT_ENCRYPT, TDSP_ENCRYPT_LOGIN_ONLY) == TDSP_OK);
+    CHECK(tdsp_connect(c) == TDSP_OK);
+
+    f = tdsp_poll(c);
+    CHECK(tdsp_fill_ev(f) == TDSP_EV_NEED_OUT);
+    drain_out(c);
+
+    f = tdsp_poll(c);
+    CHECK(tdsp_fill_ev(f) == TDSP_EV_NEED_IN);
+    make_packet(packet, 0x04, prelogin_reply, sizeof prelogin_reply);
+    feed(c, packet, 8 + sizeof prelogin_reply);
+
+    f = tdsp_poll(c);
+    CHECK(tdsp_fill_ev(f) == TDSP_EV_TLS_START);
+    CHECK(tdsp_encrypt_mode(c) == TDSP_ENCRYPT_LOGIN_ONLY);
+    CHECK(tdsp_tls_started(c) == TDSP_OK);
+
+    /* Login7 is the only encrypted packet. */
+    f = tdsp_poll(c);
+    CHECK(tdsp_fill_ev(f) == TDSP_EV_NEED_OUT);
+    drain_out(c);
+
+    /* Once it is on the wire, detach before the plaintext login response. */
+    f = tdsp_poll(c);
+    CHECK(tdsp_fill_ev(f) == TDSP_EV_TLS_STOP);
+    CHECK(tdsp_tls_stopped(c) == TDSP_OK);
+
+    f = tdsp_poll(c);
+    CHECK(tdsp_fill_ev(f) == TDSP_EV_NEED_IN);
+    make_packet(packet, 0x04, loginack_done, sizeof loginack_done);
+    feed(c, packet, 8 + sizeof loginack_done);
+    f = tdsp_poll(c);
+    CHECK(tdsp_fill_ev(f) == TDSP_EV_LOGIN_OK);
+
+    /* The ack is only valid in the stop phase. */
+    CHECK(tdsp_tls_stopped(c) == TDSP_BUSY);
+}
+
+static void test_strict_tls_order(void)
+{
+    static const unsigned char prelogin_reply[] = {
+        0x00, 0x00, 0x0B, 0x00, 0x06,
+        0x01, 0x00, 0x11, 0x00, 0x01,
+        0xFF,
+        15, 0, 40, 0, 0, 0,
+        0x01                    /* ENCRYPT_ON */
+    };
+    static const unsigned char loginack_done[] = {
+        0xAD, 10, 0,
+        0x01,
+        0x74, 0x00, 0x00, 0x04,
+        0x00,
+        16, 0,
+        0x0A, 0x00,
+        0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    };
+    unsigned char packet[512];
+    tdsp_core *c;
+    const tdsp_fill *f;
+    uint32_t off, len;
+
+    sent_len = 0;
+    c = make_core();
+    CHECK(tdsp_set_u32(c, TDSP_OPT_ENCRYPT, TDSP_ENCRYPT_STRICT) == TDSP_OK);
+    CHECK(tdsp_connect(c) == TDSP_OK);
+
+    /* TDS 8.0: TLS starts before PRELOGIN, and only once. */
+    f = tdsp_poll(c);
+    CHECK(tdsp_fill_ev(f) == TDSP_EV_TLS_START);
+    CHECK(tdsp_encrypt_mode(c) == TDSP_ENCRYPT_STRICT);
+    CHECK(tdsp_tls_started(c) == TDSP_OK);
+
+    /* PRELOGIN is built inside that TLS session. */
+    f = tdsp_poll(c);
+    CHECK(tdsp_fill_ev(f) == TDSP_EV_NEED_OUT);
+    CHECK(tdsp_out_pending(c, &off, &len));
+    CHECK(out_buf[off + 0] == 0x12);
+    drain_out(c);
+
+    f = tdsp_poll(c);
+    CHECK(tdsp_fill_ev(f) == TDSP_EV_NEED_IN);
+    make_packet(packet, 0x04, prelogin_reply, sizeof prelogin_reply);
+    feed(c, packet, 8 + sizeof prelogin_reply);
+
+    /* Login7 follows in the same TLS session: no second TLS_START. */
+    f = tdsp_poll(c);
+    CHECK(tdsp_fill_ev(f) == TDSP_EV_NEED_OUT);
+    drain_out(c);
+
+    f = tdsp_poll(c);
+    CHECK(tdsp_fill_ev(f) == TDSP_EV_NEED_IN);
+    make_packet(packet, 0x04, loginack_done, sizeof loginack_done);
+    feed(c, packet, 8 + sizeof loginack_done);
+    f = tdsp_poll(c);
+    CHECK(tdsp_fill_ev(f) == TDSP_EV_LOGIN_OK);
 }
 
 static void test_chunking(void)
@@ -2985,6 +3245,9 @@ int main(void)
 {
     test_abi_and_state();
     test_connect_and_login();
+    test_login7_split();
+    test_login_only_detach();
+    test_strict_tls_order();
     test_chunking();
     test_result_basic();
     test_result_chunked();

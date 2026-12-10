@@ -1,3 +1,5 @@
+/* tdsp_poll's phase machine: one step per call, turning buffered input into
+   the next fill or event, plus the TLS and auth acknowledgements. */
 #include "tdsp_internal.h"
 #include "tdsp_wire.h"
 
@@ -184,11 +186,25 @@ const tdsp_fill *tdsp_poll(tdsp_core *c)
     case TDSP_PHASE_AUTH:
         return tdsp_return(c, TDSP_EV_AUTH);
 
-    case TDSP_PHASE_LOGIN7_OUT:
-        if (c->out_len != 0)
+    case TDSP_PHASE_LOGIN7_OUT: {
+        int produced = 0;
+        rc = tdsp_login7_next(c, &produced);
+        if (rc != TDSP_OK) {
+            tdsp_poison(c, rc);
+            return tdsp_return(c, TDSP_EV_ERR);
+        }
+        if (produced)
             return tdsp_return(c, TDSP_EV_NEED_OUT);
+        /* The whole LOGIN7 message is on the wire. Login-only encrypts just
+           that message: the response is plaintext, so detach before reading
+           it. */
+        if (c->effective_encrypt == TDSP_ENCRYPT_LOGIN_ONLY) {
+            c->phase = TDSP_PHASE_TLS_STOP;
+            return tdsp_return(c, TDSP_EV_TLS_STOP);
+        }
         c->phase = TDSP_PHASE_LOGIN_IN;
         return tdsp_login_in(c);
+    }
 
     case TDSP_PHASE_LOGIN_IN:
         return tdsp_login_in(c);
@@ -212,6 +228,9 @@ const tdsp_fill *tdsp_poll(tdsp_core *c)
         c->phase = TDSP_PHASE_LOGIN_IN;
         return tdsp_login_in(c);
     }
+
+    case TDSP_PHASE_TLS_STOP:
+        return tdsp_return(c, TDSP_EV_TLS_STOP);
 
     case TDSP_PHASE_READY:
         if (c->batch_done) {
@@ -294,7 +313,14 @@ tdsp_rc tdsp_tls_stopped(tdsp_core *c)
 {
     if (!tdsp_core_ok(c))
         return TDSP_ERR;
-    return TDSP_BUSY;
+    switch (c->phase) {
+    case TDSP_PHASE_TLS_STOP:
+        /* The Login7 packet is on the wire; the login response is plaintext. */
+        c->phase = TDSP_PHASE_LOGIN_IN;
+        return TDSP_OK;
+    default:
+        return TDSP_BUSY;
+    }
 }
 
 tdsp_rc tdsp_auth(tdsp_core *c, const void *token, size_t len)

@@ -1,3 +1,5 @@
+/* Packet framing: outbound packet headers and pending runs, inbound header
+   assembly and input rebasing, and the SSPI reply packet. */
 #include "tdsp_internal.h"
 #include "tdsp_wire.h"
 

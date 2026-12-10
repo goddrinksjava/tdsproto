@@ -1,3 +1,5 @@
+/* The public accessors over core state: sizes, the fill record, event data,
+   column descriptors, names and return values. */
 #include "tdsp_internal.h"
 #include "tdsp_wire.h"
 
@@ -65,11 +67,6 @@ uint8_t tdsp_error_class(const tdsp_core *c)
 uint8_t tdsp_error_state(const tdsp_core *c)
 {
     return tdsp_core_ok(c) ? c->err_state : 0;
-}
-
-uint8_t tdsp_error_retry(const tdsp_core *c)
-{
-    return tdsp_core_ok(c) ? c->err_retry : 0;
 }
 
 void tdsp_error_text(const tdsp_core *c, uint32_t *off, uint32_t *len)

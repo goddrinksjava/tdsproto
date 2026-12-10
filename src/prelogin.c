@@ -1,3 +1,5 @@
+/* PRELOGIN: the option block the client sends and the server's reply,
+   including the encryption decision. */
 #include "tdsp_internal.h"
 #include "tdsp_wire.h"
 

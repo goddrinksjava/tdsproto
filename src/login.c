@@ -1,3 +1,5 @@
+/* The login exchange: the PRELOGIN reply, LOGINACK, the auth rounds and the
+   transitions between them. */
 #include "tdsp_internal.h"
 #include "tdsp_wire.h"
 
@@ -324,7 +326,7 @@ tdsp_rc tdsp_start_login(tdsp_core *c)
         c->phase = TDSP_PHASE_AUTH;
         return TDSP_OK;
     }
-    rc = tdsp_build_login7(c, c->auth_token, c->auth_len);
+    rc = tdsp_login7_begin(c);
     if (rc != TDSP_OK) {
         tdsp_poison(c, rc);
         return rc;

@@ -1,3 +1,5 @@
+/* Core lifecycle: init and version, buffers, configuration, connect, reset,
+   poisoning and the fill record. */
 #include "tdsp_internal.h"
 #include "tdsp_wire.h"
 
@@ -48,6 +50,11 @@ static void tdsp_reset_protocol(tdsp_core *c)
     c->auth_len = 0;
     c->auth_ready = 0;
     c->login_sent = 0;
+    c->l7_active = 0;
+    c->l7_stage = 0;
+    c->l7_src = 0;
+    c->l7_token = NULL;
+    c->l7_token_len = 0;
     c->sspi_rounds = 0;
     c->sspi_packet = 0;
     c->sspi_off = c->sspi_len = 0;
@@ -58,7 +65,6 @@ static void tdsp_reset_protocol(tdsp_core *c)
     c->err_number = 0;
     c->err_class = 0;
     c->err_state = 0;
-    c->err_retry = 0;
     c->err_off = c->err_len = 0;
     c->env_kind = 0;
     c->env_off = c->env_len = 0;
@@ -150,7 +156,7 @@ uint32_t tdsp_version_patch(void)
 }
 
 tdsp_rc tdsp_init(void *state, size_t state_cap, uint32_t version_major,
-                  tdsp_core **out)
+                  uint32_t version_minor, tdsp_core **out)
 {
     tdsp_core *c;
 
@@ -159,6 +165,11 @@ tdsp_rc tdsp_init(void *state, size_t state_cap, uint32_t version_major,
     if (out == NULL)
         return TDSP_ERR;
     if (version_major != TDSP_VERSION_MAJOR)
+        return TDSP_VERSION_MISMATCH;
+    /* The minor is a minimum, not a match: a caller built for a newer minor may
+       use additions this library does not have, so it is refused up front, the
+       same way a major mismatch is. A caller built for an older one works. */
+    if (version_minor > TDSP_VERSION_MINOR)
         return TDSP_VERSION_MISMATCH;
     if (state == NULL)
         return TDSP_ERR;
@@ -171,6 +182,7 @@ tdsp_rc tdsp_init(void *state, size_t state_cap, uint32_t version_major,
     c = (tdsp_core *)state;
     c->magic = TDSP_CORE_MAGIC;
     c->version = TDSP_VERSION_MAJOR;
+    c->caller_minor = version_minor;
     c->fill.magic = TDSP_FILL_MAGIC;
     c->fill.ev = TDSP_EV_NONE;
 

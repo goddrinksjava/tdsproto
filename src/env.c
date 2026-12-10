@@ -249,7 +249,6 @@ tdsp_rc tdsp_token_error(tdsp_core *c, int is_error, int *stall)
     c->err_number = (int32_t)number;
     c->err_state = state;
     c->err_class = cls;
-    c->err_retry = TDSP_RETRY_NO;
     c->err_off = 0;
     c->err_len = diag_put(c, msg, msgbytes);
 

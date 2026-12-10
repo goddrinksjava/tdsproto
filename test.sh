@@ -38,3 +38,15 @@ for f in fuzz/regress/*; do
     fi
 done
 "$out/test_fuzz_replay" $files
+
+# The LOGIN7 framing harness has its own corpus: a record that ends exactly on a
+# packet boundary once produced an empty trailing packet.
+"$cc" $cflags src/*.c fuzz/fuzz_login7.c tests/fuzz_replay.c \
+    -o "$out/test_fuzz_login7_replay"
+files=""
+for f in fuzz/regress_login7/*; do
+    if [ -e "$f" ]; then
+        files="$files $f"
+    fi
+done
+"$out/test_fuzz_login7_replay" $files

@@ -440,7 +440,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
     if (size == 0 || tdsp_state_size() > sizeof state)
         return 0;
-    if (tdsp_init(state, sizeof state, TDSP_VERSION_MAJOR, &c) != TDSP_OK)
+    if (tdsp_init(state, sizeof state, TDSP_VERSION_MAJOR, TDSP_VERSION_MINOR, &c) != TDSP_OK)
         return 0;
     if (tdsp_set_buf(c, TDSP_BUF_IN, g_in, sizeof g_in) != TDSP_OK ||
         tdsp_set_buf(c, TDSP_BUF_VALUES, g_values, sizeof g_values) != TDSP_OK ||

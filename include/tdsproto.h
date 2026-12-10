@@ -48,9 +48,12 @@ extern "C" {
      - minor: backward-compatible additions, no existing signature or layout
        changes;
      - major: anything that can break an existing caller.
-   tdsp_init checks only the major, because a caller built for an older minor
-   must keep working with a newer library. The minor and patch are exposed so a
-   caller can log or require them explicitly. */
+   tdsp_init judges both numbers. The major must be equal; the minor is a
+   minimum: a caller built for a newer minor needs a newer library, because the
+   additions it may use are not there, and that is not a configuration this
+   library supports. A caller built for an older minor works, since minors only
+   add. The library's own minor and patch are exposed so a caller can log or
+   require them explicitly. */
 #define TDSP_VERSION_MAJOR 1
 #define TDSP_VERSION_MINOR 0
 #define TDSP_VERSION_PATCH 0
@@ -111,8 +114,17 @@ typedef enum {
     TDSP_NOT_TEXT,    /* binary/varbinary/image: no text encoding */
     TDSP_ENCODING,    /* collation names no encoding the core knows */
     TDSP_ERR,
-    TDSP_VERSION_MISMATCH /* caller and library disagree on TDSP_VERSION_MAJOR */
+    TDSP_VERSION_MISMATCH /* the caller needs a different library version */
 } tdsp_rc;
+
+/* Return codes. Unless a declaration says otherwise, a function returning
+   tdsp_rc answers TDSP_OK on success or TDSP_ERR for a fault it can see: a
+   NULL or foreign handle, an index or selector out of range, a call in a phase
+   the operation does not accept, a description that does not hold together.
+   Any other code — TDSP_BUSY, TDSP_TOO_SMALL, TDSP_TOO_LONG, TDSP_NOT_TEXT,
+   TDSP_ENCODING, TDSP_NEED_IN, TDSP_VERSION_MISMATCH — is named at the
+   declaration that can return it, and no function returns a code its
+   declaration does not list. */
 
 typedef enum {
     TDSP_EV_NONE = 0,
@@ -342,7 +354,10 @@ typedef struct tdsp_params tdsp_params;
    allocates nothing: the caller passes storage sized by the corresponding
    size() function and aligned to TDSP_ALIGN. */
 
-/* The parameter list: one block holding `nparams` parameters, zeroed by init. */
+/* The parameter list: `nparams` descriptors in one caller-provided block.
+   tdsp_params_size() is the exact storage for that count and
+   tdsp_params_init() zeroes it. Neither the list nor a parameter stores a
+   value: the setters below only point at the caller's data. */
 TDSP_API size_t       tdsp_params_size(size_t nparams);
 TDSP_API tdsp_params *tdsp_params_init(void *state, size_t nparams);
 TDSP_API tdsp_param  *tdsp_params_at(tdsp_params *ps, size_t i);  /* NULL if out of range */
@@ -377,7 +392,8 @@ TDSP_API tdsp_rc tdsp_param_xml      (tdsp_param *p, const void *ptr, uint32_t l
 /* The declared size of a streamed value: NVARCHAR/XML in UTF-16 characters,
    VARBINARY/UDT in bytes. Required (after the value's setter) for a parameter
    with TDSP_PARAM_STREAM: SQL Server rejects the unknown-PLP sentinel for a
-   parameter, so the total is written before the first chunk. */
+   parameter, so the total is written before the first chunk. A total above
+   INT64_MAX is TDSP_TOO_LONG. */
 TDSP_API tdsp_rc tdsp_param_total    (tdsp_param *p, uint64_t total);
 
 /* A UDT: the type, and the value in the type's own serialization. `value` is
@@ -385,11 +401,17 @@ TDSP_API tdsp_rc tdsp_param_total    (tdsp_param *p, uint64_t total);
    because a UDT value is PLP on the wire. */
 TDSP_API tdsp_rc tdsp_param_udt        (tdsp_param *p, const tdsp_type_name *type,
                                         tdsp_bytes value);
+/* A sql_variant parameter. `v` is borrowed until TDSP_EV_SENT; the core
+   derives the base type and its properties from `value` and writes the
+   variant's own encoding. */
 TDSP_API tdsp_rc tdsp_param_sql_variant(tdsp_param *p, const tdsp_sql_variant *v);
+/* A table-valued parameter, input only and never NULL. The TVP needs its type
+   and at least one column (tdsp_tvp_type, tdsp_tvp_col_shape) and is borrowed
+   until TDSP_EV_SENT; tdsp_rpc validates every value before framing. */
 TDSP_API tdsp_rc tdsp_param_table      (tdsp_param *p, const tdsp_tvp *t);
 
 TDSP_API size_t          tdsp_type_name_size(void);       /* exact; <= TDSP_TYPE_NAME_MAX */
-TDSP_API tdsp_type_name *tdsp_type_name_init(void *state);
+TDSP_API tdsp_type_name *tdsp_type_name_init(void *state); /* zeroes; size() bytes */
 
 /* Schema and type are UTF-8 and both are required; an empty db means the
    session's current database. The slices are borrowed, not copied. */
@@ -421,6 +443,11 @@ TDSP_API tdsp_tvp *tdsp_tvp_init(void *state, uint16_t ncols, uint32_t nrows);
    sends an empty one. */
 TDSP_API tdsp_rc tdsp_tvp_type      (tdsp_tvp *t, tdsp_bytes schema,
                                      tdsp_bytes type);
+/* One column, by position: `col_shape` names its type and declared
+   properties, `col_values` the `nrows`-entry array (the member its kind
+   selects), `col_nulls` the bitmap (NULL = no NULLs), and `col_udt` the CLR
+   type of a UDT column, which the shape cannot carry. All of it is borrowed
+   until TDSP_EV_SENT. */
 TDSP_API tdsp_rc tdsp_tvp_col_shape (tdsp_tvp *t, uint16_t i, int32_t kind,
                                      uint8_t nullable, uint8_t precision,
                                      uint8_t scale, uint16_t max_len);
@@ -449,8 +476,10 @@ enum {
     TDSP_BULK_REPLACE_NULLS    = 8
 };
 
-TDSP_API size_t     tdsp_bulk_size(uint16_t ncols);
-TDSP_API tdsp_bulk *tdsp_bulk_init(void *state, uint16_t ncols);
+TDSP_API size_t     tdsp_bulk_size(uint16_t ncols);              /* exact storage */
+TDSP_API tdsp_bulk *tdsp_bulk_init(void *state, uint16_t ncols); /* zeroes */
+/* The destination's three-part name; the INSERT BULK statement is generated
+   from it and the columns. Borrowed until TDSP_EV_SENT. */
 TDSP_API tdsp_rc    tdsp_bulk_table(tdsp_bulk *b, const tdsp_type_name *table);
 
 /* `max_len`: NVARCHAR in characters, VARBINARY in bytes; 0xFFFF means MAX.
@@ -466,8 +495,9 @@ TDSP_API tdsp_rc tdsp_bulk_options(tdsp_bulk *b, uint32_t flags);
 /* Frames the INSERT BULK batch. The caller pumps to TDSP_EV_DONE, which is
    when the stream opens: tdsp_bulk_rows before that is TDSP_BUSY, because the
    request's response must be consumed before the next request may be sent.
-   `begin` records `c` in `b`; the operational calls below reject a different
-   core with TDSP_ERR. */
+   TDSP_BUSY also while a request, stream or bulk copy is still open. `begin`
+   records `c` in `b`; the operational calls below reject a different core with
+   TDSP_ERR. */
 TDSP_API tdsp_rc tdsp_bulk_begin(tdsp_core *c, tdsp_bulk *b);
 
 /* One chunk's data, set per column rather than through a struct. The values and
@@ -479,31 +509,45 @@ TDSP_API tdsp_rc tdsp_bulk_nulls (tdsp_core *c, tdsp_bulk *b, uint16_t i, const 
 TDSP_API tdsp_rc tdsp_bulk_rows  (tdsp_core *c, tdsp_bulk *b, uint32_t nrows);
 
 /* Writes DONE and the final packet; the server's reply follows as ordinary
-   events, with the row count in tdsp_done_affected. Abandoning a copy without
-   this condemns the connection. */
+   events, with the row count in tdsp_done_affected. TDSP_BUSY until the last
+   chunk is drained. Abandoning a copy without this condemns the connection. */
 TDSP_API tdsp_rc tdsp_bulk_end(tdsp_core *c, tdsp_bulk *b);
 
 /* ------------------------------------------------------------------- setup */
 
+/* Exact storage for tdsp_init, aligned to TDSP_ALIGN. There is no maximum:
+   reserve that size (or more) in an arena or a static array. */
 TDSP_API size_t     tdsp_state_size(void);
 TDSP_API size_t     tdsp_col_size(void);              /* == TDSP_COL_BYTES */
 TDSP_API size_t     tdsp_meta_size(uint16_t max_cols);/* == max_cols * TDSP_COL_BYTES */
 
 /* The library's exact semantic version. A caller compiled against a different
-   major gets TDSP_VERSION_MISMATCH from tdsp_init. Minor and patch are
-   informational here; compare them yourself only when a feature requires it. */
+   major, or against a newer minor, gets TDSP_VERSION_MISMATCH from tdsp_init;
+   these return the library's own numbers, so a caller can compare or log the two
+   halves of a rejected handshake. */
 TDSP_API uint32_t tdsp_version_major(void);
 TDSP_API uint32_t tdsp_version_minor(void);
 TDSP_API uint32_t tdsp_version_patch(void);
 
-/* Validates the caller's major version, the state capacity and its alignment,
-   then zeroes `state` and returns the handle. `state_cap` must be at least
-   tdsp_state_size(); a smaller value returns TDSP_TOO_SMALL. On any failure
-   *out is NULL (when `out` is non-NULL) and `state` is untouched. No I/O, no
-   allocation. A dangling `state` cannot be detected here or anywhere else;
-   neither can a `state_cap` larger than the object actually behind `state`. */
+/* Validates the caller's versions, the state capacity and its alignment, then
+   zeroes `state` and returns the handle. `state_cap` must be at least
+   tdsp_state_size(); a smaller value returns TDSP_TOO_SMALL. A NULL `state` or
+   `out`, or a `state` not aligned to TDSP_ALIGN, returns TDSP_ERR. On any
+   failure *out is NULL (when `out` is non-NULL) and `state` is untouched. No
+   I/O, no allocation. A dangling `state` cannot be detected here or anywhere
+   else; neither can a `state_cap` larger than the object actually behind
+   `state`.
+
+   `version_major` and `version_minor` are the caller's own header's constants.
+   A different major, or a minor newer than the library's, returns
+   TDSP_VERSION_MISMATCH; a caller built for an older minor is accepted, since
+   minors only add. The minor is kept on the core, so a later library can still
+   tell how old a caller's expectations are.
+
+   Returns TDSP_OK, TDSP_TOO_SMALL, TDSP_VERSION_MISMATCH or TDSP_ERR, and no
+   other code. */
 TDSP_API tdsp_rc tdsp_init(void *state, size_t state_cap, uint32_t version_major,
-                           tdsp_core **out);
+                           uint32_t version_minor, tdsp_core **out);
 
 enum { TDSP_BUF_IN, TDSP_BUF_VALUES, TDSP_BUF_NULLS,
        TDSP_BUF_META, TDSP_BUF_DIAG, TDSP_BUF_ENV, TDSP_BUF_OUT };
@@ -517,7 +561,7 @@ enum {
     TDSP_ENCRYPT_OPTIONAL   = 0,
     TDSP_ENCRYPT_REQUIRED   = 1,   /* full session */
     TDSP_ENCRYPT_LOGIN_ONLY = 2,   /* TLS for LOGIN7 only, then detach */
-    TDSP_ENCRYPT_STRICT     = 3,   /* TLS before PRELOGIN (TDS 8.0) */
+    TDSP_ENCRYPT_STRICT     = 3,   /* TLS 1.3 before PRELOGIN, ALPN "tds/8.0" (TDS 8.0) */
     TDSP_ENCRYPT_NONE       = 4    /* no TLS */
 };
 
@@ -533,10 +577,13 @@ enum {
    it), `values` (packed cells, aligned to sizeof(void*)), `nulls` (fixed
    TDSP_NULLS_BYTES), `meta` (column descriptors), `diag`/`env` (decoded UTF-8
    strings of the latest ERROR/INFO and ENVCHANGE/routing), `out` (framed
-   packets). Capacities are checked by tdsp_connect(). */
+   packets). Capacities are checked by tdsp_connect(), where the minimum of
+   each and the out/packet-size relation are known: `diag` and `env` have no
+   minimum beyond non-empty and truncate a longer string. */
 TDSP_API tdsp_rc tdsp_set_buf(tdsp_core *c, uint32_t which, void *p, size_t cap);
 
-/* Copied into fixed fields: host <= 255 bytes, the rest <= 127. */
+/* Copied into fixed fields: host <= 255 bytes, the rest <= 127, else
+   TDSP_TOO_LONG. */
 TDSP_API tdsp_rc tdsp_set_str(tdsp_core *c, uint32_t which, const char *s, size_t len);
 
 /* TDSP_OPT_PACKET_SIZE is the TDS packet size in bytes, header included
@@ -544,8 +591,11 @@ TDSP_API tdsp_rc tdsp_set_str(tdsp_core *c, uint32_t which, const char *s, size_
 TDSP_API tdsp_rc tdsp_set_u32(tdsp_core *c, uint32_t which, uint32_t v);
 
 /* Validates the buffers and options, queues PRELOGIN (or the TLS start) and
-   performs no I/O. Fails with TDSP_TOO_SMALL when `out` cannot hold one
-   packet or the login record does not fit in one packet. */
+   performs no I/O. A required buffer below its minimum is TDSP_TOO_SMALL (in
+   < TDSP_IN_MIN, values < TDSP_FIXED_INLINE_MAX, nulls < TDSP_NULLS_BYTES,
+   meta < TDSP_COL_BYTES, out < packet_size). LOGIN7 is built later, during
+   polling, and framed across as many packets as the negotiated size needs, so
+   the record does not have to fit `out`. */
 TDSP_API tdsp_rc tdsp_connect(tdsp_core *c);
 
 /* Same buffers and options, new session. */
@@ -577,6 +627,9 @@ TDSP_API int  tdsp_codepage_supported(uint16_t codepage);
    the run is non-empty, so there is no failure result. */
 TDSP_API void tdsp_in_slot(const tdsp_core *c, uint32_t *off, uint32_t *len);
 TDSP_API void tdsp_in_advance(tdsp_core *c, uint32_t received);
+/* No more bytes will arrive: EOF or a local socket error. The next poll that
+   would otherwise ask for input reports TDSP_EV_CLOSED instead; output already
+   queued is still drained first. */
 TDSP_API void tdsp_input_closed(tdsp_core *c);
 
 /* Bytes to hand to the socket / TLS layer, as an (off,len) run into `out`.
@@ -618,10 +671,18 @@ TDSP_API uint16_t tdsp_fill_count (const tdsp_fill *f);  /* COLUMNS: columns */
 
    A request larger than `out` is normal: it is framed in packet_size chunks
    across as many drains as needed. Returns TDSP_OK when accepted, TDSP_BUSY
-   while a request/stream/fill is open, TDSP_ERR for a bad state or argument.
+   while a request/stream/fill is open, TDSP_TOO_LONG when a payload does not
+   fit the wire's 32-bit length (exec/rpc only), TDSP_ERR for a bad state or
+   argument. skip answers TDSP_BUSY while the request is still being sent, a
+   stream is open, or a bulk copy owns the connection; cancel adds
+   TDSP_TOO_SMALL when `out` cannot hold its 8-byte ATTENTION packet; close
+   adds nothing.
 
-   tdsp_skip(c, 0) is valid at any point, including right after
-   TDSP_EV_TOO_SMALL, and discards the rest of the result set. */
+   tdsp_skip(c, n) discards the next n cells (a streamed value included) and
+   tdsp_skip(c, 0) discards the rest of the result set; both are valid at any
+   point, including right after TDSP_EV_TOO_SMALL. tdsp_close marks the input
+   side closed (the state tdsp_input_closed sets) and is otherwise a no-op: it
+   sends nothing. */
 TDSP_API tdsp_rc tdsp_exec  (tdsp_core *c, const void *sql, size_t len);
 TDSP_API tdsp_rc tdsp_rpc   (tdsp_core *c, const void *proc, size_t proc_len,
                              const tdsp_params *params);
@@ -652,9 +713,13 @@ enum { TDSP_FIXED = 0, TDSP_VAR = 1 };   /* cell representation */
    TDSP_EV_COLUMNS { first, count } batches, then rows. Descriptors are opaque
    and live in `meta`; these accessors are the only way to read them. */
 TDSP_API uint16_t tdsp_ncols       (const tdsp_core *c);
+/* TDSP_FIXED | TDSP_VAR: how the cell's bytes are laid out in `values`. */
 TDSP_API uint8_t  tdsp_col_kind    (const tdsp_core *c, uint16_t i);
+/* The wire type code (TDS TYPE_INFO), for display and diagnostics. */
 TDSP_API uint8_t  tdsp_col_tds_type(const tdsp_core *c, uint16_t i);
 TDSP_API uint16_t tdsp_col_elem    (const tdsp_core *c, uint16_t i); /* FIXED: cell bytes (0 for NULLTYPE); VAR: TDSP_VAR_CELL_BYTES */
+/* The declared maximum: characters for nchar/nvarchar, bytes for binary and
+   varbinary, 0xFFFF for a MAX type; a fixed-width type reports its own size. */
 TDSP_API uint16_t tdsp_col_max_len (const tdsp_core *c, uint16_t i);
 
 /* decimal/numeric: `scale` is the number the cell's 10^-scale needs, and
@@ -683,14 +748,18 @@ TDSP_API void     tdsp_col_collation(const tdsp_core *c, uint16_t i, uint8_t out
 /* Names are never stored: each is a borrowed UTF-16LE slice of `in`, valid
    during the TDSP_EV_COLUMNS batch that includes column i and until the next
    poll. A conforming name is at most 128 UTF-16 units, so a 384-byte output
-   buffer always fits. */
+   buffer always fits; a smaller one is TDSP_TOO_SMALL, with *used the size
+   needed. `_size` is that size in UTF-8 (0 when the column has no name),
+   `_utf8` transcodes, and `_ref` hands out the raw UTF-16LE (off,len) without
+   copying. */
 TDSP_API uint32_t tdsp_col_name_utf8_size(const tdsp_core *c, uint16_t i);
 TDSP_API tdsp_rc  tdsp_col_name_utf8     (const tdsp_core *c, uint16_t i,
                                           char *dst, size_t cap, size_t *used);
 TDSP_API void     tdsp_col_name_ref      (const tdsp_core *c, uint16_t i,
                                           uint32_t *off, uint16_t *len);
 
-/* Pure UTF-16LE -> UTF-8 helper, usable on a name or on any inline cell. */
+/* Pure UTF-16LE -> UTF-8 helper, usable on a name or on any inline cell. A
+   short destination is TDSP_TOO_SMALL, with *used the size needed. */
 TDSP_API tdsp_rc  tdsp_name_utf8         (const void *src, uint32_t len,
                                           char *dst, size_t cap, size_t *used);
 
@@ -764,14 +833,24 @@ TDSP_API void tdsp_auth_token(const tdsp_core *c, uint32_t *off, uint32_t *len);
 /* Answers TDSP_EV_AUTH with the driver's token for that round. The first call
    (off/len were 0/0) fills LOGIN7's SSPI field; each later call is answered
    with a packet of type 0x11. An empty token is refused: the exchange cannot
-   continue without a reply. The bytes must stay valid until the packet is
-   written (TDSP_EV_NEED_OUT and the next poll). */
+   continue without a reply. The bytes must stay valid until the login message
+   is fully written (the last TDSP_EV_NEED_OUT the login produces, and the next
+   poll); a later round's token is valid until its 0x11 packet is written.
+   TDSP_BUSY when no token is due; building the first token's LOGIN7 can also
+   answer TDSP_TOO_LONG or TDSP_TOO_SMALL. */
 TDSP_API tdsp_rc tdsp_auth(tdsp_core *c, const void *token, size_t len);
 
 /* Phase acknowledgements, not a change of encoding: the core only ever sees
    plaintext TDS and the driver terminates TLS on both sides. started(): the
    handshake finished — the driver now encrypts `out` and decrypts `in`.
-   stopped(): the driver detached after the login-only packet. */
+   stopped(): the driver detached after the login-only Login7 message (the only
+   encrypted bytes). A login-only connection returns TDSP_EV_TLS_STOP once the
+   last packet of that message is on the wire, before the plaintext login
+   response is read.
+
+   started() is TDSP_BUSY when no handshake is pending, and building PRELOGIN
+   or LOGIN7 can answer TDSP_TOO_SMALL or TDSP_TOO_LONG. stopped() is
+   TDSP_BUSY unless the login-only Login7 message has been written. */
 TDSP_API tdsp_rc tdsp_tls_started(tdsp_core *c);
 TDSP_API tdsp_rc tdsp_tls_stopped(tdsp_core *c);
 
@@ -781,7 +860,6 @@ TDSP_API tdsp_rc tdsp_tls_stopped(tdsp_core *c);
    `env` strings are (off,len) into those buffers and stay valid until the next
    poll; a string longer than its buffer is truncated to fit. A token body
    whose 16-bit length does not fit in `in` fails the connection. */
-enum { TDSP_RETRY_NO, TDSP_RETRY_SAFE, TDSP_RETRY_UNSAFE };
 
 /* ENVCHANGE kinds ([MS-TDS] 2.2.7.9). The ones marked `core` are connection
    state: the core consumes them and they never reach TDSP_EV_ENVCHANGE — read
@@ -801,16 +879,26 @@ enum {
     TDSP_ENV_ROUTING = 20
 };
 
+/* The latest ERROR or INFO token: `number` is SQL Server's error number (e.g.
+   18456), `class` its severity, `state` its state byte, and the message is
+   UTF-8 in `diag` as (off,len) — valid until the next poll, truncated to the
+   `diag` capacity, never NUL-terminated. Read them in the TDSP_EV_ERROR /
+   TDSP_EV_INFO callback: the next token overwrites them. */
 TDSP_API int32_t  tdsp_error_number (const tdsp_core *c);
 TDSP_API uint8_t  tdsp_error_class  (const tdsp_core *c);
 TDSP_API uint8_t  tdsp_error_state  (const tdsp_core *c);
-TDSP_API uint8_t  tdsp_error_retry  (const tdsp_core *c);
 TDSP_API void     tdsp_error_text   (const tdsp_core *c, uint32_t *off, uint32_t *len);
 
-/* Bytes needed for the last TDSP_TOO_SMALL: the `meta` size for too many
-   columns, or the minimum packet size when the login record did not fit. */
+/* Bytes needed for the last TDSP_EV_TOO_SMALL: the `meta` size for a result
+   set with too many column descriptors. It is 0 when the fill was not a
+   metadata overflow. */
 TDSP_API uint32_t tdsp_required     (const tdsp_core *c);
 
+/* The last DONE token: `affected` is its row count when DONE_COUNT was set
+   (0 otherwise), and `flags` is the raw TDS status word — 0x0001 MORE,
+   0x0002 ERROR, 0x0004 INXACT, 0x0010 COUNT, 0x0020 ATTN, 0x0100 SRVERROR.
+   Every DONE overwrites both; a batch of several statements leaves the last
+   one's, so sum `affected` yourself when each statement reports one. */
 TDSP_API uint64_t tdsp_done_affected(const tdsp_core *c);
 TDSP_API uint16_t tdsp_done_flags   (const tdsp_core *c);
 
@@ -820,7 +908,7 @@ TDSP_API uint16_t tdsp_done_flags   (const tdsp_core *c);
    and its identity, not a result column. Nothing is stored: the name and the
    cell are borrowed until the next poll, and the core keeps no table of
    returns. */
-TDSP_API uint16_t tdsp_return_ordinal  (const tdsp_core *c);
+TDSP_API uint16_t tdsp_return_ordinal  (const tdsp_core *c); /* 1-based, among the RETURNVALUEs */
 TDSP_API uint8_t  tdsp_return_status   (const tdsp_core *c); /* 1 = fByRefValue (OUTPUT) */
 TDSP_API void     tdsp_return_name     (const tdsp_core *c, uint32_t *off, uint16_t *len);
 TDSP_API uint8_t  tdsp_return_kind     (const tdsp_core *c); /* TDSP_FIXED | TDSP_VAR */
@@ -830,12 +918,19 @@ TDSP_API uint8_t  tdsp_return_scale    (const tdsp_core *c); /* DECIMAL only */
 TDSP_API uint8_t  tdsp_return_precision(const tdsp_core *c); /* DECIMAL only */
 TDSP_API uint8_t  tdsp_return_encoding (const tdsp_core *c);
 
+/* TDSP_EV_ENVCHANGE: `kind` is a TDSP_ENV_* value, the changed value (when it
+   has one) is UTF-8 in `env` as (off,len), and `packet_size` is set only for
+   TDSP_ENV_PACKET_SIZE. Any out pointer may be NULL. */
 TDSP_API void     tdsp_envchange    (const tdsp_core *c, uint8_t *kind,
                                      uint32_t *off, uint32_t *len,
                                      uint16_t *packet_size);
+/* TDSP_EV_LOGIN_OK: the server's TDS version as LOGINACK carries it (e.g.
+   0x74000004 for 7.4) and its major/minor/build. Any out pointer may be NULL. */
 TDSP_API void     tdsp_login        (const tdsp_core *c, uint32_t *tds,
                                      uint16_t *major, uint16_t *minor,
                                      uint16_t *build);
+/* TDSP_EV_ROUTING: the alternate host, UTF-8 in `env` as (off,len), and the
+   port to dial. Any out pointer may be NULL. */
 TDSP_API void     tdsp_routing      (const tdsp_core *c, uint32_t *off,
                                      uint32_t *len, uint16_t *port);
 

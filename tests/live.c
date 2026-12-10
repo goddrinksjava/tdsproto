@@ -854,7 +854,7 @@ int main(int argc, char **argv)
 
     if (tdsp_state_size() > sizeof g_state)
         fail("state buffer too small");
-    CHECK(tdsp_init(g_state, sizeof g_state, TDSP_VERSION_MAJOR, &c) == TDSP_OK);
+    CHECK(tdsp_init(g_state, sizeof g_state, TDSP_VERSION_MAJOR, TDSP_VERSION_MINOR, &c) == TDSP_OK);
     CHECK(tdsp_set_buf(c, TDSP_BUF_IN, g_in, sizeof g_in) == TDSP_OK);
     CHECK(tdsp_set_buf(c, TDSP_BUF_VALUES, g_values, sizeof g_values) == TDSP_OK);
     CHECK(tdsp_set_buf(c, TDSP_BUF_NULLS, g_nulls, sizeof g_nulls) == TDSP_OK);

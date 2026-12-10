@@ -34,12 +34,14 @@ The unit suite is C11 only and links nothing but libc.
 ```sh
 ./fuzz.sh server          # arbitrary server bytes through the result parser
 ./fuzz.sh api             # random builder calls and request framing
+./fuzz.sh login7          # LOGIN7 framed across packet boundaries
 ./fuzz.sh server -max_total_time=600
 ```
 
-Each run defaults to 60 seconds. The `server` harness is also built by
-`test.sh` with `tests/fuzz_replay.c`, which replays every file under
-`fuzz/regress/`; an input that found a bug stays there as a regression.
+Each run defaults to 60 seconds. The `server` and `login7` harnesses are also
+built by `test.sh` with `tests/fuzz_replay.c`, which replays every file under
+`fuzz/regress/` and `fuzz/regress_login7/`; an input that found a bug stays
+there as a regression.
 
 ## Live tests
 
@@ -48,6 +50,31 @@ Server. It covers login, result cells, a multi-packet batch, a streamed result,
 RPC scalar and streamed `nvarchar(max)` parameters, a TVP round trip, an empty
 and a two-column/two-row bulk copy, and cancellation followed by a reusable
 connection.
+
+`tests/live_tls.c` (run by `tests/live_login_only.sh`) drives the TLS
+login-only (`ENCRYPT_OFF`) path with an OpenSSL memory-BIO transport: the
+handshake records travel inside TDS packets, the Login7 message is sealed as
+TLS records, then the driver detaches and the login response and the rest of
+the session are plaintext. It needs OpenSSL:
+
+```sh
+sh tests/live_login_only.sh          # same host/port/user/password/database arguments
+```
+
+The wire (verified against SQL Server 2022) is: handshake, then only the
+Login7 message encrypted, then the plaintext login response; no close_notify is
+exchanged.
+
+`tests/live_strict.sh` runs the same driver in TDS 8.0 (strict) mode: TLS 1.3
+with ALPN `tds/8.0` on the raw socket before PRELOGIN, the whole session inside
+TLS, no detach. It is verified against **SQL Server 2025** (17.0.x). SQL Server
+2022 on Linux does not support TLS 1.3 or strict encryption, so the 2022 image
+cannot run it. Strict needs a server certificate (`network.tlscert` /
+`network.tlskey`) and `network.forcestrict 1`:
+
+```sh
+sh tests/live_strict.sh   # 127.0.0.1 14336 sa Strict_Test1x master
+```
 
 ```sh
 podman run -d --rm --name tdsp-mssql \
@@ -66,7 +93,8 @@ It is deliberately **not** part of `test.sh`: the unit suite needs no server.
   `TDSP_EV_AUTH` (`tdsp_auth_token` gives the server's): the first goes in
   LOGIN7, later ones answer the server with a `0x11` packet, up to eight rounds.
   A login ROUTING ENVCHANGE surfaces as `TDSP_EV_ROUTING` with the alternate host
-  and port in `tdsp_routing`.
+  and port in `tdsp_routing`. LOGIN7 is a message framed across as many packets
+  as the negotiated size needs, so the record may be larger than `packet_size`.
 - LOGINACK, ENVCHANGE, ERROR/INFO and DONE parsing during login.
 - `tdsp_exec`: a UTF-8 SQL batch converted to UTF-16LE and framed across as many
   packets as `out` needs, with the ALL_HEADERS transaction-descriptor block.
@@ -108,6 +136,39 @@ It is deliberately **not** part of `test.sh`: the unit suite needs no server.
   transcoding via `tdsp_name_utf8`, `tdsp_utf8`/`tdsp_utf16` and `tdsp_text_*`.
   Supported code pages: 437, 850, 874, 932, 936, 949, 950 and 1250–1258, as
   reported by `tdsp_codepage_supported`; unassigned bytes become U+FFFD.
+
+## Buffer sizes
+
+Every buffer is caller-provided and never grows. `tdsp_connect` rejects a
+buffer below its minimum with `TDSP_TOO_SMALL`.
+
+| buffer | minimum | recommended |
+|---|---|---|
+| `in` | `TDSP_IN_MIN` (8 KiB) | 32 KiB |
+| `values` | 24 B (`TDSP_FIXED_INLINE_MAX`) | 32 KiB |
+| `nulls` | `TDSP_NULLS_BYTES` (512 B, 4096 cells) | the same |
+| `meta` | `TDSP_COL_BYTES` (32 B) for every column you accept | `TDSP_META_MAX` (128 KiB, 4096 columns) |
+| `diag` | 1 B, but a 2048-character message needs 8 KiB | 8 KiB |
+| `env` | 1 B, but a full ENVCHANGE value needs 1 KiB | 1 KiB |
+| `out` | the configured packet size (`TDSP_OPT_PACKET_SIZE`, 512…32767) | 2× the packet size |
+
+`in` holds the largest unit the parser must keep whole — an ERROR/INFO token, a
+UDT column descriptor or a `sql_variant` cell — not a whole packet (the framer
+appends payload in pieces) and not a large `varchar` (it streams). `values`
+holds one fill; the fill stops at `TDSP_MAX_CELLS` cells, at a full `values`, at
+a full `in`, or at a row/stream boundary, and it may end mid-row. `meta` is the
+only buffer with a maximum: a result wider than `meta_cap / TDSP_COL_BYTES`
+columns fails the connection, it does not truncate.
+
+`diag` and `env` have no enforced floor, because a short buffer truncates the
+string instead of failing; size them for the text you want in full. `out` is
+sized once from the configured packet size: the core never sends a packet larger
+than `min(negotiated, configured, out_cap)`, and a server that raises the packet
+size only raises the inbound maximum.
+
+Measured on a 64 MiB stream: 32 KiB is within ~5% of 64 KiB for `in`, and
+`values` is flat from 8 to 128 KiB because the 4096-cell cap, not the buffer,
+sets the fill size. 16 KiB is the memory-constrained choice.
 
 ## Not implemented yet
 
